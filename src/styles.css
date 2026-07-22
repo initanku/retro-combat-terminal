@@ -59,10 +59,21 @@
   --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
   --color-sidebar-border: var(--sidebar-border);
   --color-sidebar-ring: var(--sidebar-ring);
+  --color-terminal-green: var(--terminal-green);
+  --color-terminal-green-dim: var(--terminal-green-dim);
+  --color-terminal-red: var(--terminal-red);
+  --color-terminal-red-dim: var(--terminal-red-dim);
+  --color-terminal-amber: var(--terminal-amber);
+  --color-terminal-gold: var(--terminal-gold);
+  --color-terminal-bg: var(--terminal-bg);
+  --color-terminal-panel: var(--terminal-panel);
+  --color-terminal-muted: var(--terminal-muted);
+  --font-pixel: "Press Start 2P", monospace;
+  --font-mono-crt: "VT323", monospace;
 }
 
 :root {
-  --radius: 0.625rem;
+  --radius: 0rem;
   --background: oklch(1 0 0);
   --foreground: oklch(0.129 0.042 264.695);
   --card: oklch(1 0 0);
@@ -95,6 +106,17 @@
   --sidebar-accent-foreground: oklch(0.208 0.042 265.755);
   --sidebar-border: oklch(0.929 0.013 255.508);
   --sidebar-ring: oklch(0.704 0.04 256.788);
+
+  /* Retro terminal palette */
+  --terminal-bg: #090909;
+  --terminal-panel: #0e0e0e;
+  --terminal-green: #00ff66;
+  --terminal-green-dim: #22dd55;
+  --terminal-red: #ff3b3b;
+  --terminal-red-dim: #dd2222;
+  --terminal-amber: #ffb347;
+  --terminal-gold: #ffcc33;
+  --terminal-muted: #6b6b6b;
 }
 
 .dark {
@@ -138,7 +160,148 @@
   }
 
   body {
-    background-color: var(--color-background);
-    color: var(--color-foreground);
+    background-color: var(--terminal-bg);
+    color: var(--terminal-green);
+    font-family: var(--font-mono-crt);
+    image-rendering: pixelated;
   }
+}
+
+/* CRT scanlines + subtle flicker overlay */
+.crt-screen {
+  position: relative;
+  background-color: var(--terminal-bg);
+}
+.crt-screen::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  background: repeating-linear-gradient(
+    to bottom,
+    rgba(0, 255, 102, 0.04) 0px,
+    rgba(0, 255, 102, 0.04) 1px,
+    transparent 1px,
+    transparent 3px
+  );
+  z-index: 40;
+}
+.crt-screen::after {
+  content: "";
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  background: radial-gradient(ellipse at center, transparent 55%, rgba(0, 0, 0, 0.55) 100%);
+  z-index: 41;
+  animation: crt-flicker 4s infinite steps(1);
+}
+@keyframes crt-flicker {
+  0%, 96%, 100% { opacity: 1; }
+  97% { opacity: 0.94; }
+  98% { opacity: 1; }
+  99% { opacity: 0.97; }
+}
+
+@keyframes cursor-blink {
+  0%, 50% { opacity: 1; }
+  51%, 100% { opacity: 0; }
+}
+.pixel-cursor::after {
+  content: "▊";
+  margin-left: 2px;
+  color: var(--terminal-green);
+  animation: cursor-blink 1s infinite;
+}
+
+@keyframes log-fade-in {
+  from { opacity: 0; transform: translateY(2px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.log-entry { animation: log-fade-in 0.25s ease-out; }
+
+.pixel-panel {
+  background-color: var(--terminal-panel);
+  border: 2px solid var(--terminal-green);
+  box-shadow:
+    0 0 0 2px var(--terminal-bg),
+    0 0 0 4px var(--terminal-green-dim),
+    0 0 24px rgba(0, 255, 102, 0.15) inset;
+}
+.pixel-panel-red {
+  background-color: var(--terminal-panel);
+  border: 2px solid var(--terminal-red);
+  box-shadow:
+    0 0 0 2px var(--terminal-bg),
+    0 0 0 4px var(--terminal-red-dim);
+}
+.pixel-input {
+  background: #000;
+  border: 2px solid var(--terminal-green-dim);
+  color: var(--terminal-green);
+  font-family: var(--font-mono-crt);
+  font-size: 1.25rem;
+  padding: 0.5rem 0.75rem;
+  outline: none;
+  width: 100%;
+  caret-color: var(--terminal-green);
+}
+.pixel-input:focus {
+  border-color: var(--terminal-green);
+  box-shadow: 0 0 12px rgba(0, 255, 102, 0.4);
+}
+
+.pixel-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  font-family: "Press Start 2P", monospace;
+  font-size: 0.7rem;
+  letter-spacing: 0.05em;
+  padding: 0.75rem 1rem;
+  background: #000;
+  color: var(--terminal-green);
+  border: 2px solid var(--terminal-green);
+  cursor: pointer;
+  text-transform: uppercase;
+  transition: transform 0.05s ease, box-shadow 0.15s ease, background 0.15s ease;
+  box-shadow: 4px 4px 0 var(--terminal-green-dim);
+}
+.pixel-btn:hover:not(:disabled) {
+  background: rgba(0, 255, 102, 0.1);
+  box-shadow: 4px 4px 0 var(--terminal-green-dim), 0 0 16px rgba(0, 255, 102, 0.5);
+}
+.pixel-btn:active:not(:disabled) {
+  transform: translate(4px, 4px);
+  box-shadow: 0 0 0 var(--terminal-green-dim);
+}
+.pixel-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+  box-shadow: 4px 4px 0 #222;
+}
+.pixel-btn-red {
+  color: var(--terminal-red);
+  border-color: var(--terminal-red);
+  box-shadow: 4px 4px 0 var(--terminal-red-dim);
+}
+.pixel-btn-red:hover:not(:disabled) {
+  background: rgba(255, 59, 59, 0.12);
+  box-shadow: 4px 4px 0 var(--terminal-red-dim), 0 0 16px rgba(255, 59, 59, 0.5);
+}
+.pixel-btn-amber {
+  color: var(--terminal-amber);
+  border-color: var(--terminal-amber);
+  box-shadow: 4px 4px 0 #b8802e;
+}
+.pixel-btn-amber:hover:not(:disabled) {
+  background: rgba(255, 179, 71, 0.12);
+  box-shadow: 4px 4px 0 #b8802e, 0 0 16px rgba(255, 179, 71, 0.4);
+}
+
+.font-pixel { font-family: "Press Start 2P", monospace; }
+.font-crt { font-family: "VT323", monospace; }
+
+.health-bar-fill {
+  transition: width 0.6s cubic-bezier(0.22, 1, 0.36, 1), background-color 0.6s ease;
 }
