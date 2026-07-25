@@ -1,5 +1,8 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { Socket } from "socket.io-client";
+import api from "@/api/axios";
+import { connectSocket } from "@/api/socket";
 
 export const Route = createFileRoute("/")({
   head: () => ({
@@ -26,67 +29,246 @@ type OnlinePlayer = { name: string; status: "online" | "idle" };
 
 type LogEntry = { id: number; text: string; kind: "info" | "hit" | "miss" | "system" };
 
-const INITIAL_PLAYERS: OnlinePlayer[] = [
-  { name: "ShadowFox", status: "online" },
-  { name: "Ghost_9", status: "online" },
-  { name: "NEO_ronin", status: "idle" },
-  { name: "byte.knuckle", status: "online" },
-  { name: "cr7sh", status: "online" },
-  { name: "voidwalker", status: "idle" },
-  { name: "0xREAPER", status: "online" },
-  { name: "static.hex", status: "online" },
-];
+type FightState = {
+  fightId?: string;
+  _id?: string;
+  playerA: string;
+  playerB: string;
+  healthA: number;
+  healthB: number;
+  currentTurn: string;
+  state: "active" | "finished";
+  betAmount: number;
+  log: string[];
+  winner?: string;
+};
+
+type IncomingChallenge = { challengeId: string; from: string; bet: number };
+
+function isMyTurn(fight: FightState | null, username: string) {
+  if (!fight || fight.state !== "active") return false;
+  return fight.currentTurn === username.toLowerCase();
+}
+
+function classifyLog(text: string): LogEntry["kind"] {
+  const t = text.toLowerCase();
+  if (t.includes("wins") || t.includes("defeated") || t.includes("fled") || t.includes("started")) return "system";
+  if (t.includes("miss")) return "miss";
+  if (t.includes("damage") || t.includes("punch") || t.includes("kick") || t.includes("hit")) return "hit";
+  return "info";
+}
+
+function toLogEntries(log: string[]): LogEntry[] {
+  return log.map((text, i) => ({ id: i, text, kind: classifyLog(text) }));
+}
 
 function Index() {
   const [screen, setScreen] = useState<Screen>("login");
   const [username, setUsername] = useState("");
-  const [coins, setCoins] = useState(420);
+  const [coins, setCoins] = useState(0);
   const [rewardIn, setRewardIn] = useState(0); // seconds until next claim
-  const [challenge, setChallenge] = useState<{ from: string; bet: number } | null>(null);
-  const [opponent, setOpponent] = useState<string>("ShadowFox");
-  const [bet, setBet] = useState<number>(50);
-  const [outcome, setOutcome] = useState<"win" | "lose" | null>(null);
-  const [fightLog, setFightLog] = useState<LogEntry[]>([]);
-  const [playerHp, setPlayerHp] = useState(100);
-  const [oppHp, setOppHp] = useState(100);
+  const [challenge, setChallenge] = useState<IncomingChallenge | null>(null);
+  const [onlineUsers, setOnlineUsers] = useState<string[]>([]);
+  const [socket, setSocket] = useState<Socket | null>(null);
+  const [fight, setFight] = useState<FightState | null>(null);
+  const [finishedFight, setFinishedFight] = useState<FightState | null>(null);
+  const [authError, setAuthError] = useState("");
+  const [authLoading, setAuthLoading] = useState(false);
 
-  // Simulate an incoming challenge in the lobby occasionally
-  useEffect(() => {
-    if (screen !== "lobby" || challenge) return;
-    const t = setTimeout(() => {
-      setChallenge({ from: "ShadowFox", bet: 50 });
-    }, 6000);
-    return () => clearTimeout(t);
-  }, [screen, challenge]);
-
-  // Reward countdown tick
+  // Reward countdown tick (approximation between polls)
   useEffect(() => {
     if (rewardIn <= 0) return;
     const t = setInterval(() => setRewardIn((s) => Math.max(0, s - 1)), 1000);
     return () => clearInterval(t);
   }, [rewardIn]);
 
-  const handleLogin = (name: string) => {
-    setUsername(name || "guest_" + Math.floor(Math.random() * 999));
+  const fetchClaimStatus = useCallback(async () => {
+    try {
+      const res = await api.get("/claim/status");
+      const canClaim: boolean = res.data.canClaim;
+      const remainingMs: number = res.data.remainingTime ?? 0;
+      setRewardIn(canClaim ? 0 : Math.floor(remainingMs / 1000));
+    } catch (err) {
+      console.error("claim status failed", err);
+    }
+  }, []);
+
+  const setupSocketListeners = useCallback(
+    (s: Socket, uname: string) => {
+      s.on("error_message", ({ message }: { message: string }) => {
+        console.error("Server error:", message);
+        setAuthError(message);
+      });
+      s.on("connected", (data: { onlineUsers: string[] }) => {
+        setOnlineUsers(data.onlineUsers ?? []);
+      });
+      s.on("online_users", (users: string[]) => {
+        setOnlineUsers(users ?? []);
+      });
+      s.on(
+        "receive_challenge",
+        ({ challengeId, fromUser, betAmount }: { challengeId: string; fromUser: string; betAmount: number }) => {
+          setChallenge({ challengeId, from: fromUser, bet: betAmount });
+        },
+      );
+      s.on("challenge_accepted", () => {
+        /* fight_started will follow */
+      });
+      s.on("challenge_rejected", () => {
+        /* silent — could surface a toast later */
+      });
+      s.on("fight_started", (data: FightState) => {
+        setChallenge(null);
+        setFinishedFight(null);
+        setFight(data);
+        setScreen("fight");
+      });
+      s.on("fight_update", (data: FightState) => {
+        if (data.state === "finished") {
+          setFinishedFight(data);
+          setFight(null);
+          setScreen("result");
+          void fetchClaimStatus();
+        } else {
+          setFight(data);
+        }
+      });
+      s.on("force_disconnect", () => {
+        alert("You logged in from another session.");
+        s.disconnect();
+        localStorage.removeItem("token");
+        localStorage.removeItem("username");
+        location.reload();
+      });
+      void uname;
+    },
+    [fetchClaimStatus],
+  );
+
+  // Restore existing session
+  useEffect(() => {
+    const storedToken = typeof window !== "undefined" ? localStorage.getItem("token") : null;
+    const storedUsername = typeof window !== "undefined" ? localStorage.getItem("username") : null;
+    if (!storedToken || !storedUsername) return;
+    setUsername(storedUsername);
     setScreen("lobby");
+    const s = connectSocket(storedToken);
+    setSocket(s);
+    setupSocketListeners(s, storedUsername);
+    void fetchClaimStatus();
+    return () => {
+      s.disconnect();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const handleRegister = async (name: string, password: string) => {
+    setAuthError("");
+    setAuthLoading(true);
+    try {
+      await api.post("/auth/register", { username: name, password });
+      setAuthError("Registered — you can now log in.");
+    } catch (err: any) {
+      setAuthError(err?.response?.data?.error || "Registration failed");
+    } finally {
+      setAuthLoading(false);
+    }
   };
 
-  const startFight = (opp: string, wager: number) => {
-    setOpponent(opp);
-    setBet(wager);
-    setPlayerHp(100);
-    setOppHp(100);
-    setOutcome(null);
-    setFightLog([{ id: Date.now(), text: "-- FIGHT STARTED --", kind: "system" }]);
-    setScreen("fight");
+  const handleLogin = async (name: string, password: string) => {
+    setAuthError("");
+    setAuthLoading(true);
+    try {
+      const res = await api.post("/auth/login", { username: name, password });
+      const token: string = res.data.token;
+      const uname: string = res.data.username;
+      if (typeof res.data.coins === "number") setCoins(res.data.coins);
+      localStorage.setItem("token", token);
+      localStorage.setItem("username", uname);
+      setUsername(uname);
+      setScreen("lobby");
+      const s = connectSocket(token);
+      setSocket(s);
+      setupSocketListeners(s, uname);
+      await fetchClaimStatus();
+    } catch (err: any) {
+      setAuthError(err?.response?.data?.error || "Login failed");
+    } finally {
+      setAuthLoading(false);
+    }
   };
 
-  const finishFight = (win: boolean, log: LogEntry[]) => {
-    setOutcome(win ? "win" : "lose");
-    setCoins((c) => c + (win ? bet : -bet));
-    setFightLog(log);
-    setScreen("result");
+  const handleLogout = () => {
+    localStorage.removeItem("token");
+    localStorage.removeItem("username");
+    socket?.disconnect();
+    setSocket(null);
+    setFight(null);
+    setFinishedFight(null);
+    setOnlineUsers([]);
+    setUsername("");
+    setScreen("login");
   };
+
+  const claimCoins = async () => {
+    try {
+      const res = await api.post("/claim");
+      if (typeof res.data.coins === "number") setCoins(res.data.coins);
+      await fetchClaimStatus();
+    } catch (err: any) {
+      const remaining = err?.response?.data?.remainingTime;
+      if (remaining) setRewardIn(Math.floor(remaining / 1000));
+    }
+  };
+
+  const sendChallenge = (toUser: string, wager: number) => {
+    if (!socket || !toUser.trim()) return;
+    socket.emit("send_challenge", { toUser: toUser.trim(), betAmount: Number(wager) || 0 });
+  };
+
+  const acceptChallenge = () => {
+    if (!socket || !challenge) return;
+    socket.emit("accept_challenge", { challengeId: challenge.challengeId });
+    setChallenge(null);
+  };
+
+  const rejectChallenge = () => {
+    if (!socket || !challenge) return;
+    socket.emit("reject_challenge", { challengeId: challenge.challengeId });
+    setChallenge(null);
+  };
+
+  const sendFightAction = (action: "PUNCH" | "KICK" | "FLEE") => {
+    if (!socket || !fight) return;
+    socket.emit("fight_action", { fightId: fight.fightId || fight._id, action });
+  };
+
+  // Derive per-fight view values
+  const activeView = useMemo(() => {
+    if (!fight) return null;
+    const iAmA = fight.playerA === username;
+    return {
+      opponent: iAmA ? fight.playerB : fight.playerA,
+      myHp: iAmA ? fight.healthA : fight.healthB,
+      oppHp: iAmA ? fight.healthB : fight.healthA,
+      myTurn: isMyTurn(fight, username),
+      log: toLogEntries(fight.log),
+      bet: fight.betAmount,
+    };
+  }, [fight, username]);
+
+  const resultView = useMemo(() => {
+    if (!finishedFight) return null;
+    const iAmA = finishedFight.playerA === username;
+    return {
+      opponent: iAmA ? finishedFight.playerB : finishedFight.playerA,
+      myHp: iAmA ? finishedFight.healthA : finishedFight.healthB,
+      oppHp: iAmA ? finishedFight.healthB : finishedFight.healthA,
+      won: finishedFight.winner === username,
+      log: toLogEntries(finishedFight.log),
+      bet: finishedFight.betAmount,
+    };
+  }, [finishedFight, username]);
 
   return (
     <div className="crt-screen min-h-screen flex flex-col">
@@ -97,50 +279,58 @@ function Index() {
         connected={screen !== "login"}
       />
       <main className="flex-1 w-full max-w-6xl mx-auto px-4 py-6 md:py-10">
-        {screen === "login" && <LoginScreen onLogin={handleLogin} />}
+        {screen === "login" && (
+          <LoginScreen
+            onLogin={handleLogin}
+            onRegister={handleRegister}
+            loading={authLoading}
+            error={authError}
+          />
+        )}
         {screen === "lobby" && (
           <LobbyScreen
             username={username}
             coins={coins}
             rewardIn={rewardIn}
-            onClaim={() => {
-              setCoins((c) => c + 100);
-              setRewardIn(4 * 3600 + 12 * 60); // 4h 12m
-            }}
+            onClaim={claimCoins}
             challenge={challenge}
-            onAcceptChallenge={() => {
-              if (challenge) startFight(challenge.from, challenge.bet);
-              setChallenge(null);
-            }}
-            onRejectChallenge={() => setChallenge(null)}
-            onSendChallenge={(opp, wager) => startFight(opp, wager)}
+            onAcceptChallenge={acceptChallenge}
+            onRejectChallenge={rejectChallenge}
+            onSendChallenge={sendChallenge}
+            onlineUsers={onlineUsers}
+            onLogout={handleLogout}
           />
         )}
-        {screen === "fight" && (
+        {screen === "fight" && activeView && (
           <FightScreen
             username={username || "you"}
-            opponent={opponent}
-            bet={bet}
-            playerHp={playerHp}
-            oppHp={oppHp}
-            setPlayerHp={setPlayerHp}
-            setOppHp={setOppHp}
-            fightLog={fightLog}
-            setFightLog={setFightLog}
-            onFinish={finishFight}
+            opponent={activeView.opponent}
+            bet={activeView.bet}
+            playerHp={activeView.myHp}
+            oppHp={activeView.oppHp}
+            yourTurn={activeView.myTurn}
+            fightLog={activeView.log}
+            onAction={sendFightAction}
           />
         )}
-        {screen === "result" && (
+        {screen === "result" && resultView && (
           <ResultScreen
-            outcome={outcome!}
+            outcome={resultView.won ? "win" : "lose"}
             username={username || "you"}
-            opponent={opponent}
-            bet={bet}
-            playerHp={playerHp}
-            oppHp={oppHp}
-            fightLog={fightLog}
-            onRematch={() => startFight(opponent, bet)}
-            onLobby={() => setScreen("lobby")}
+            opponent={resultView.opponent}
+            bet={resultView.bet}
+            playerHp={resultView.myHp}
+            oppHp={resultView.oppHp}
+            fightLog={resultView.log}
+            onRematch={() => {
+              sendChallenge(resultView.opponent, resultView.bet);
+              setFinishedFight(null);
+              setScreen("lobby");
+            }}
+            onLobby={() => {
+              setFinishedFight(null);
+              setScreen("lobby");
+            }}
           />
         )}
       </main>
@@ -224,7 +414,17 @@ function formatDuration(sec: number) {
 }
 
 /* ------------------------------ Login ------------------------------ */
-function LoginScreen({ onLogin }: { onLogin: (name: string) => void }) {
+function LoginScreen({
+  onLogin,
+  onRegister,
+  loading,
+  error,
+}: {
+  onLogin: (name: string, password: string) => void;
+  onRegister: (name: string, password: string) => void;
+  loading: boolean;
+  error: string;
+}) {
   const [name, setName] = useState("");
   const [pw, setPw] = useState("");
   return (
@@ -234,6 +434,11 @@ function LoginScreen({ onLogin }: { onLogin: (name: string) => void }) {
         <div>&gt; connection established</div>
         <div className="pixel-cursor">&gt; awaiting credentials</div>
       </div>
+      {error && (
+        <div className="mb-4 border-2 border-terminal-red/60 bg-black/60 p-2 font-crt text-terminal-red text-lg">
+          &gt; {error}
+        </div>
+      )}
       <div className="space-y-4">
         <label className="block">
           <span className="font-pixel text-[10px] text-terminal-green">USERNAME</span>
@@ -256,10 +461,18 @@ function LoginScreen({ onLogin }: { onLogin: (name: string) => void }) {
           />
         </label>
         <div className="flex gap-3 pt-2">
-          <button className="pixel-btn flex-1" onClick={() => onLogin(name)}>
+          <button
+            className="pixel-btn flex-1"
+            disabled={loading}
+            onClick={() => onLogin(name, pw)}
+          >
             LOGIN
           </button>
-          <button className="pixel-btn pixel-btn-amber flex-1" onClick={() => onLogin(name)}>
+          <button
+            className="pixel-btn pixel-btn-amber flex-1"
+            disabled={loading}
+            onClick={() => onRegister(name, pw)}
+          >
             REGISTER
           </button>
         </div>
@@ -281,6 +494,8 @@ function LobbyScreen({
   onAcceptChallenge,
   onRejectChallenge,
   onSendChallenge,
+  onlineUsers,
+  onLogout,
 }: {
   username: string;
   coins: number;
@@ -290,9 +505,15 @@ function LobbyScreen({
   onAcceptChallenge: () => void;
   onRejectChallenge: () => void;
   onSendChallenge: (opp: string, bet: number) => void;
+  onlineUsers: string[];
+  onLogout: () => void;
 }) {
   const [target, setTarget] = useState("");
   const [wager, setWager] = useState(50);
+
+  const players: OnlinePlayer[] = onlineUsers
+    .filter((u) => u !== username)
+    .map((name) => ({ name, status: "online" as const }));
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
@@ -331,6 +552,9 @@ function LobbyScreen({
             </button>
           )}
         </div>
+        <button className="pixel-btn pixel-btn-red w-full mt-5" onClick={onLogout}>
+          LOGOUT
+        </button>
       </section>
 
       {/* CENTER: challenge */}
@@ -400,9 +624,12 @@ function LobbyScreen({
 
       {/* RIGHT: online players */}
       <section className="lg:col-span-4 pixel-panel p-5">
-        <SectionTitle>ONLINE_PLAYERS [{INITIAL_PLAYERS.length}]</SectionTitle>
+        <SectionTitle>ONLINE_PLAYERS [{players.length}]</SectionTitle>
         <div className="mt-3 max-h-[420px] overflow-y-auto pr-1 space-y-2">
-          {INITIAL_PLAYERS.map((p) => (
+          {players.length === 0 && (
+            <div className="font-crt text-terminal-muted text-lg">&gt; no other operators connected</div>
+          )}
+          {players.map((p) => (
             <div
               key={p.name}
               className="flex items-center justify-between border-2 border-terminal-green/30 px-3 py-2 bg-black/60"
@@ -449,105 +676,27 @@ function FightScreen({
   bet,
   playerHp,
   oppHp,
-  setPlayerHp,
-  setOppHp,
   fightLog,
-  setFightLog,
-  onFinish,
+  yourTurn,
+  onAction,
 }: {
   username: string;
   opponent: string;
   bet: number;
   playerHp: number;
   oppHp: number;
-  setPlayerHp: (fn: (n: number) => number) => void;
-  setOppHp: (fn: (n: number) => number) => void;
   fightLog: LogEntry[];
-  setFightLog: (fn: (l: LogEntry[]) => LogEntry[]) => void;
-  onFinish: (win: boolean, log: LogEntry[]) => void;
+  yourTurn: boolean;
+  onAction: (action: "PUNCH" | "KICK" | "FLEE") => void;
 }) {
-  const [yourTurn, setYourTurn] = useState(true);
   const logRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     logRef.current?.scrollTo({ top: logRef.current.scrollHeight, behavior: "smooth" });
   }, [fightLog]);
 
-  const appendLog = (text: string, kind: LogEntry["kind"] = "info") => {
-    setFightLog((l) => [...l, { id: Date.now() + Math.random(), text, kind }]);
-  };
-
-  const checkEnd = (pHp: number, oHp: number, extraLog?: LogEntry) => {
-    if (pHp <= 0 || oHp <= 0) {
-      const win = oHp <= 0;
-      const finalLog = (log: LogEntry[]) => {
-        const out = extraLog ? [...log, extraLog] : log;
-        return [
-          ...out,
-          {
-            id: Date.now() + Math.random(),
-            text: win ? `${opponent} defeated. ${username} wins!` : `${username} was defeated.`,
-            kind: "system" as const,
-          },
-        ];
-      };
-      setFightLog(finalLog);
-      // Use current log snapshot via microtask
-      setTimeout(() => onFinish(win, finalLog(fightLog)), 400);
-      return true;
-    }
-    return false;
-  };
-
-  const opponentTurn = () => {
-    setTimeout(() => {
-      const roll = Math.random();
-      if (roll < 0.12) {
-        appendLog(`${opponent} missed.`, "miss");
-      } else {
-        const dmg = 8 + Math.floor(Math.random() * 22);
-        appendLog(`${opponent} ${roll < 0.5 ? "punched" : "kicked"} for ${dmg} damage.`, "hit");
-        setPlayerHp((h) => {
-          const n = Math.max(0, h - dmg);
-          checkEnd(n, oppHp);
-          return n;
-        });
-      }
-      setYourTurn(true);
-    }, 900);
-  };
-
-  const attack = (kind: "PUNCH" | "KICK") => {
-    if (!yourTurn) return;
-    setYourTurn(false);
-    const roll = Math.random();
-    if (roll < 0.1) {
-      appendLog(`${username} slipped and took 8 damage.`, "miss");
-      setPlayerHp((h) => Math.max(0, h - 8));
-      opponentTurn();
-      return;
-    }
-    const dmg = kind === "PUNCH" ? 10 + Math.floor(Math.random() * 12) : 14 + Math.floor(Math.random() * 18);
-    appendLog(`${username} ${kind.toLowerCase()}ed for ${dmg} damage.`, "hit");
-    setOppHp((h) => {
-      const n = Math.max(0, h - dmg);
-      if (n <= 0) {
-        setTimeout(() => onFinish(true, [...fightLog, {
-          id: Date.now(), text: `${opponent} defeated. ${username} wins!`, kind: "system"
-        }]), 500);
-      } else {
-        opponentTurn();
-      }
-      return n;
-    });
-  };
-
-  const flee = () => {
-    appendLog(`${username} fled the arena. ${opponent} wins!`, "system");
-    setTimeout(() => onFinish(false, [...fightLog, {
-      id: Date.now(), text: `${username} fled. ${opponent} wins!`, kind: "system"
-    }]), 400);
-  };
+  const attack = (kind: "PUNCH" | "KICK") => onAction(kind);
+  const flee = () => onAction("FLEE");
 
   return (
     <div className="space-y-6">
