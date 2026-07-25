@@ -414,7 +414,17 @@ function formatDuration(sec: number) {
 }
 
 /* ------------------------------ Login ------------------------------ */
-function LoginScreen({ onLogin }: { onLogin: (name: string) => void }) {
+function LoginScreen({
+  onLogin,
+  onRegister,
+  loading,
+  error,
+}: {
+  onLogin: (name: string, password: string) => void;
+  onRegister: (name: string, password: string) => void;
+  loading: boolean;
+  error: string;
+}) {
   const [name, setName] = useState("");
   const [pw, setPw] = useState("");
   return (
@@ -424,6 +434,11 @@ function LoginScreen({ onLogin }: { onLogin: (name: string) => void }) {
         <div>&gt; connection established</div>
         <div className="pixel-cursor">&gt; awaiting credentials</div>
       </div>
+      {error && (
+        <div className="mb-4 border-2 border-terminal-red/60 bg-black/60 p-2 font-crt text-terminal-red text-lg">
+          &gt; {error}
+        </div>
+      )}
       <div className="space-y-4">
         <label className="block">
           <span className="font-pixel text-[10px] text-terminal-green">USERNAME</span>
@@ -446,10 +461,18 @@ function LoginScreen({ onLogin }: { onLogin: (name: string) => void }) {
           />
         </label>
         <div className="flex gap-3 pt-2">
-          <button className="pixel-btn flex-1" onClick={() => onLogin(name)}>
+          <button
+            className="pixel-btn flex-1"
+            disabled={loading}
+            onClick={() => onLogin(name, pw)}
+          >
             LOGIN
           </button>
-          <button className="pixel-btn pixel-btn-amber flex-1" onClick={() => onLogin(name)}>
+          <button
+            className="pixel-btn pixel-btn-amber flex-1"
+            disabled={loading}
+            onClick={() => onRegister(name, pw)}
+          >
             REGISTER
           </button>
         </div>
@@ -471,6 +494,8 @@ function LobbyScreen({
   onAcceptChallenge,
   onRejectChallenge,
   onSendChallenge,
+  onlineUsers,
+  onLogout,
 }: {
   username: string;
   coins: number;
@@ -480,9 +505,15 @@ function LobbyScreen({
   onAcceptChallenge: () => void;
   onRejectChallenge: () => void;
   onSendChallenge: (opp: string, bet: number) => void;
+  onlineUsers: string[];
+  onLogout: () => void;
 }) {
   const [target, setTarget] = useState("");
   const [wager, setWager] = useState(50);
+
+  const players: OnlinePlayer[] = onlineUsers
+    .filter((u) => u !== username)
+    .map((name) => ({ name, status: "online" as const }));
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
@@ -521,6 +552,9 @@ function LobbyScreen({
             </button>
           )}
         </div>
+        <button className="pixel-btn pixel-btn-red w-full mt-5" onClick={onLogout}>
+          LOGOUT
+        </button>
       </section>
 
       {/* CENTER: challenge */}
@@ -590,9 +624,12 @@ function LobbyScreen({
 
       {/* RIGHT: online players */}
       <section className="lg:col-span-4 pixel-panel p-5">
-        <SectionTitle>ONLINE_PLAYERS [{INITIAL_PLAYERS.length}]</SectionTitle>
+        <SectionTitle>ONLINE_PLAYERS [{players.length}]</SectionTitle>
         <div className="mt-3 max-h-[420px] overflow-y-auto pr-1 space-y-2">
-          {INITIAL_PLAYERS.map((p) => (
+          {players.length === 0 && (
+            <div className="font-crt text-terminal-muted text-lg">&gt; no other operators connected</div>
+          )}
+          {players.map((p) => (
             <div
               key={p.name}
               className="flex items-center justify-between border-2 border-terminal-green/30 px-3 py-2 bg-black/60"
@@ -639,105 +676,27 @@ function FightScreen({
   bet,
   playerHp,
   oppHp,
-  setPlayerHp,
-  setOppHp,
   fightLog,
-  setFightLog,
-  onFinish,
+  yourTurn,
+  onAction,
 }: {
   username: string;
   opponent: string;
   bet: number;
   playerHp: number;
   oppHp: number;
-  setPlayerHp: (fn: (n: number) => number) => void;
-  setOppHp: (fn: (n: number) => number) => void;
   fightLog: LogEntry[];
-  setFightLog: (fn: (l: LogEntry[]) => LogEntry[]) => void;
-  onFinish: (win: boolean, log: LogEntry[]) => void;
+  yourTurn: boolean;
+  onAction: (action: "PUNCH" | "KICK" | "FLEE") => void;
 }) {
-  const [yourTurn, setYourTurn] = useState(true);
   const logRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     logRef.current?.scrollTo({ top: logRef.current.scrollHeight, behavior: "smooth" });
   }, [fightLog]);
 
-  const appendLog = (text: string, kind: LogEntry["kind"] = "info") => {
-    setFightLog((l) => [...l, { id: Date.now() + Math.random(), text, kind }]);
-  };
-
-  const checkEnd = (pHp: number, oHp: number, extraLog?: LogEntry) => {
-    if (pHp <= 0 || oHp <= 0) {
-      const win = oHp <= 0;
-      const finalLog = (log: LogEntry[]) => {
-        const out = extraLog ? [...log, extraLog] : log;
-        return [
-          ...out,
-          {
-            id: Date.now() + Math.random(),
-            text: win ? `${opponent} defeated. ${username} wins!` : `${username} was defeated.`,
-            kind: "system" as const,
-          },
-        ];
-      };
-      setFightLog(finalLog);
-      // Use current log snapshot via microtask
-      setTimeout(() => onFinish(win, finalLog(fightLog)), 400);
-      return true;
-    }
-    return false;
-  };
-
-  const opponentTurn = () => {
-    setTimeout(() => {
-      const roll = Math.random();
-      if (roll < 0.12) {
-        appendLog(`${opponent} missed.`, "miss");
-      } else {
-        const dmg = 8 + Math.floor(Math.random() * 22);
-        appendLog(`${opponent} ${roll < 0.5 ? "punched" : "kicked"} for ${dmg} damage.`, "hit");
-        setPlayerHp((h) => {
-          const n = Math.max(0, h - dmg);
-          checkEnd(n, oppHp);
-          return n;
-        });
-      }
-      setYourTurn(true);
-    }, 900);
-  };
-
-  const attack = (kind: "PUNCH" | "KICK") => {
-    if (!yourTurn) return;
-    setYourTurn(false);
-    const roll = Math.random();
-    if (roll < 0.1) {
-      appendLog(`${username} slipped and took 8 damage.`, "miss");
-      setPlayerHp((h) => Math.max(0, h - 8));
-      opponentTurn();
-      return;
-    }
-    const dmg = kind === "PUNCH" ? 10 + Math.floor(Math.random() * 12) : 14 + Math.floor(Math.random() * 18);
-    appendLog(`${username} ${kind.toLowerCase()}ed for ${dmg} damage.`, "hit");
-    setOppHp((h) => {
-      const n = Math.max(0, h - dmg);
-      if (n <= 0) {
-        setTimeout(() => onFinish(true, [...fightLog, {
-          id: Date.now(), text: `${opponent} defeated. ${username} wins!`, kind: "system"
-        }]), 500);
-      } else {
-        opponentTurn();
-      }
-      return n;
-    });
-  };
-
-  const flee = () => {
-    appendLog(`${username} fled the arena. ${opponent} wins!`, "system");
-    setTimeout(() => onFinish(false, [...fightLog, {
-      id: Date.now(), text: `${username} fled. ${opponent} wins!`, kind: "system"
-    }]), 400);
-  };
+  const attack = (kind: "PUNCH" | "KICK") => onAction(kind);
+  const flee = () => onAction("FLEE");
 
   return (
     <div className="space-y-6">
